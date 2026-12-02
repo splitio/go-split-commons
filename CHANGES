@@ -1,3 +1,6 @@
+10.3.1 (Dec 2, 2026)
+- Fixed a nil pointer panic in the feature flag synchronizer when the upstream splitChanges fetch returns an error (for example, HTTP 503). Referenced segments and large segments of partial results are still synchronized, and the original error is returned.
+
 10.3.0 (Oct 30, 2026)
 - Added support for config streaming updates:
     - Added the `CONFIG_UPDATE` update type and the `ConfigChangeUpdate` DTO, a new `ConfigUpdateWorker`, and the `ConfigUpdateQueueSize` push config option.
