@@ -1,8 +1,11 @@
 package synchronizer
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,6 +13,7 @@ import (
 	"github.com/splitio/go-split-commons/v10/conf"
 	"github.com/splitio/go-split-commons/v10/dtos"
 	"github.com/splitio/go-split-commons/v10/engine/grammar"
+	"github.com/splitio/go-split-commons/v10/engine/grammar/constants"
 	"github.com/splitio/go-split-commons/v10/flagsets"
 	hcMock "github.com/splitio/go-split-commons/v10/healthcheck/mocks"
 	"github.com/splitio/go-split-commons/v10/push"
@@ -17,6 +21,7 @@ import (
 	"github.com/splitio/go-split-commons/v10/service/api"
 	"github.com/splitio/go-split-commons/v10/service/api/specs"
 	httpMocks "github.com/splitio/go-split-commons/v10/service/mocks"
+	"github.com/splitio/go-split-commons/v10/storage/inmemory/mutexmap"
 	"github.com/splitio/go-split-commons/v10/storage/mocks"
 	storageMock "github.com/splitio/go-split-commons/v10/storage/mocks"
 	"github.com/stretchr/testify/assert"
@@ -1016,6 +1021,356 @@ func TestSplitUpdateWithReferencedSegments(t *testing.T) {
 	splitMockStorage.AssertExpectations(t)
 	appMonitorMock.AssertExpectations(t)
 	ruleBasedSegmentMockStorage.AssertExpectations(t)
+}
+
+func TestSynchronizeFeatureFlagsReturnsErrorForNilResult(t *testing.T) {
+	var nilResult *split.UpdateResult
+	httpError := &dtos.HTTPError{Code: http.StatusServiceUnavailable}
+	ffChange := &dtos.SplitChangeUpdate{}
+	splitUpdater := &syncMocks.SplitUpdaterMock{}
+	splitUpdater.On("SynchronizeFeatureFlags", ffChange).Return(nilResult, httpError).Once()
+	segmentUpdater := &syncMocks.SegmentUpdaterMock{}
+	largeSegmentUpdater := &syncMocks.LargeSegmentUpdaterMock{}
+	syncForTest := NewSynchronizer(conf.AdvancedConfig{}, SplitTasks{}, Workers{
+		SplitUpdater:        splitUpdater,
+		SegmentUpdater:      segmentUpdater,
+		LargeSegmentUpdater: largeSegmentUpdater,
+	}, logging.NewLogger(&logging.LoggerOptions{}), nil)
+
+	err := syncForTest.SynchronizeFeatureFlags(ffChange)
+
+	assert.Same(t, httpError, err)
+	splitUpdater.AssertExpectations(t)
+	assert.Empty(t, segmentUpdater.Calls)
+	assert.Empty(t, largeSegmentUpdater.Calls)
+}
+
+func TestSynchronizeFeatureFlagsSynchronizesReferencesOnError(t *testing.T) {
+	testCases := []struct {
+		name              string
+		segmentError      error
+		largeSegmentError error
+	}{
+		{name: "successful downstream updates"},
+		{
+			name:              "downstream errors do not replace split error",
+			segmentError:      errors.New("segment update failed"),
+			largeSegmentError: errors.New("large segment update failed"),
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			expectedError := errors.New("split update failed")
+			ffChange := &dtos.SplitChangeUpdate{}
+			result := &split.UpdateResult{
+				ReferencedSegments:      []string{"segment1"},
+				ReferencedLargeSegments: []string{"large1"},
+			}
+			splitUpdater := &syncMocks.SplitUpdaterMock{}
+			splitUpdater.On("SynchronizeFeatureFlags", ffChange).Return(result, expectedError).Once()
+			segmentUpdater := &syncMocks.SegmentUpdaterMock{}
+			var segmentCalls int32
+			segmentUpdater.On("IsSegmentCached").Return(false).Once()
+			segmentUpdater.On("SynchronizeSegment", "segment1", (*int64)(nil)).
+				Run(func(args mock.Arguments) { atomic.AddInt32(&segmentCalls, 1) }).
+				Return(&segment.UpdateResult{}, testCase.segmentError).Once()
+			largeSegmentUpdater := &syncMocks.LargeSegmentUpdaterMock{}
+			var largeSegmentCalls int32
+			largeSegmentUpdater.On("IsCached", "large1").Return(false).Once()
+			largeSegmentUpdater.On("SynchronizeLargeSegment", "large1", (*int64)(nil)).
+				Run(func(args mock.Arguments) { atomic.AddInt32(&largeSegmentCalls, 1) }).
+				Return((*int64)(nil), testCase.largeSegmentError).Once()
+			syncForTest := NewSynchronizer(conf.AdvancedConfig{}, SplitTasks{}, Workers{
+				SplitUpdater:        splitUpdater,
+				SegmentUpdater:      segmentUpdater,
+				LargeSegmentUpdater: largeSegmentUpdater,
+			}, logging.NewLogger(&logging.LoggerOptions{}), nil)
+
+			err := syncForTest.SynchronizeFeatureFlags(ffChange)
+
+			assert.Same(t, expectedError, err)
+			assert.Eventually(t, func() bool {
+				return atomic.LoadInt32(&segmentCalls) == 1 && atomic.LoadInt32(&largeSegmentCalls) == 1
+			}, 2*time.Second, 10*time.Millisecond)
+			segmentUpdater.AssertNumberOfCalls(t, "SynchronizeSegment", 1)
+			largeSegmentUpdater.AssertNumberOfCalls(t, "SynchronizeLargeSegment", 1)
+			splitUpdater.AssertExpectations(t)
+			segmentUpdater.AssertExpectations(t)
+			largeSegmentUpdater.AssertExpectations(t)
+		})
+	}
+}
+
+func TestSynchronizeFeatureFlagsHandlesNilResult(t *testing.T) {
+	var nilResult *split.UpdateResult
+	ffChange := &dtos.SplitChangeUpdate{}
+	splitUpdater := &syncMocks.SplitUpdaterMock{}
+	splitUpdater.On("SynchronizeFeatureFlags", ffChange).Return(nilResult, nil).Once()
+	segmentUpdater := &syncMocks.SegmentUpdaterMock{}
+	largeSegmentUpdater := &syncMocks.LargeSegmentUpdaterMock{}
+	syncForTest := NewSynchronizer(conf.AdvancedConfig{}, SplitTasks{}, Workers{
+		SplitUpdater:        splitUpdater,
+		SegmentUpdater:      segmentUpdater,
+		LargeSegmentUpdater: largeSegmentUpdater,
+	}, logging.NewLogger(&logging.LoggerOptions{}), nil)
+
+	err := syncForTest.SynchronizeFeatureFlags(ffChange)
+
+	assert.NoError(t, err)
+	splitUpdater.AssertExpectations(t)
+	assert.Empty(t, segmentUpdater.Calls)
+	assert.Empty(t, largeSegmentUpdater.Calls)
+}
+
+func TestSynchronizeFeatureFlagsHandlesEmptyResult(t *testing.T) {
+	ffChange := &dtos.SplitChangeUpdate{}
+	splitUpdater := &syncMocks.SplitUpdaterMock{}
+	splitUpdater.On("SynchronizeFeatureFlags", ffChange).Return(&split.UpdateResult{}, nil).Once()
+	segmentUpdater := &syncMocks.SegmentUpdaterMock{}
+	largeSegmentUpdater := &syncMocks.LargeSegmentUpdaterMock{}
+	syncForTest := NewSynchronizer(conf.AdvancedConfig{}, SplitTasks{}, Workers{
+		SplitUpdater:        splitUpdater,
+		SegmentUpdater:      segmentUpdater,
+		LargeSegmentUpdater: largeSegmentUpdater,
+	}, logging.NewLogger(&logging.LoggerOptions{}), nil)
+
+	err := syncForTest.SynchronizeFeatureFlags(ffChange)
+
+	assert.NoError(t, err)
+	splitUpdater.AssertExpectations(t)
+	assert.Empty(t, segmentUpdater.Calls)
+	assert.Empty(t, largeSegmentUpdater.Calls)
+}
+
+func TestSynchronizeFeatureFlagsAfterError(t *testing.T) {
+	var nilResult *split.UpdateResult
+	httpError := &dtos.HTTPError{Code: http.StatusServiceUnavailable}
+	ffChange := &dtos.SplitChangeUpdate{}
+	splitUpdater := &syncMocks.SplitUpdaterMock{}
+	splitUpdater.On("SynchronizeFeatureFlags", ffChange).Return(nilResult, httpError).Once()
+	splitUpdater.On("SynchronizeFeatureFlags", ffChange).Return(&split.UpdateResult{}, nil).Once()
+	syncForTest := NewSynchronizer(conf.AdvancedConfig{}, SplitTasks{}, Workers{
+		SplitUpdater: splitUpdater,
+	}, logging.NewLogger(&logging.LoggerOptions{}), nil)
+
+	err := syncForTest.SynchronizeFeatureFlags(ffChange)
+	assert.Same(t, httpError, err)
+	err = syncForTest.SynchronizeFeatureFlags(ffChange)
+	assert.NoError(t, err)
+
+	splitUpdater.AssertExpectations(t)
+	splitUpdater.AssertNumberOfCalls(t, "SynchronizeFeatureFlags", 2)
+}
+
+func TestSynchronizeFeatureFlagsHTTP503(t *testing.T) {
+	var requestCount int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requestCount, 1)
+		assert.Equal(t, "/splitChanges", r.URL.Path)
+		assert.Equal(t, "-1", r.URL.Query().Get("since"))
+		assert.Equal(t, "-1", r.URL.Query().Get("rbSince"))
+		assert.Equal(t, specs.FLAG_V1_3, r.URL.Query().Get("s"))
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	logger := logging.NewLogger(&logging.LoggerOptions{})
+	splitStorage := &storageMock.SplitStorageMock{}
+	splitStorage.On("ChangeNumber").Return(int64(-1), nil).Once()
+	ruleBasedSegmentStorage := &mocks.MockRuleBasedSegmentStorage{}
+	largeSegmentStorage := &mocks.MockLargeSegmentStorage{}
+	var syncErrorCount int32
+	telemetryStorage := storageMock.MockTelemetryStorage{
+		RecordSyncErrorCall: func(resource, status int) {
+			atomic.AddInt32(&syncErrorCount, 1)
+			assert.Equal(t, telemetry.SplitSync, resource)
+			assert.Equal(t, http.StatusServiceUnavailable, status)
+		},
+	}
+	appMonitor := &hcMock.ApplicationMonitorMock{}
+	appMonitor.On("NotifyEvent", mock.Anything).Return().Once()
+	ruleBuilder := grammar.NewRuleBuilder(nil, ruleBasedSegmentStorage, largeSegmentStorage, goClientFeatureFlagsRules, goClientRuleBasedSegmentRules, logger, nil)
+	fetcher := api.NewHTTPSplitFetcher("", conf.AdvancedConfig{
+		SdkURL:      server.URL,
+		HTTPTimeout: 5,
+	}, logger, dtos.Metadata{})
+	splitUpdater := split.NewSplitUpdater(splitStorage, ruleBasedSegmentStorage, fetcher, logger, telemetryStorage, appMonitor, flagsets.NewFlagSetFilter(nil), ruleBuilder, true, specs.FLAG_V1_3)
+	segmentUpdater := &syncMocks.SegmentUpdaterMock{}
+	largeSegmentUpdater := &syncMocks.LargeSegmentUpdaterMock{}
+	syncForTest := NewSynchronizer(conf.AdvancedConfig{}, SplitTasks{}, Workers{
+		SplitUpdater:        splitUpdater,
+		SegmentUpdater:      segmentUpdater,
+		LargeSegmentUpdater: largeSegmentUpdater,
+	}, logger, nil)
+	ffChange := dtos.NewSplitChangeUpdate(
+		dtos.NewBaseUpdate(dtos.NewBaseMessage(0, "some"), 2),
+		common.Int64Ref(-1),
+		nil,
+	)
+
+	err := syncForTest.SynchronizeFeatureFlags(ffChange)
+
+	var httpError *dtos.HTTPError
+	if assert.ErrorAs(t, err, &httpError) {
+		assert.Equal(t, http.StatusServiceUnavailable, httpError.Code)
+	}
+	assert.Equal(t, int32(1), atomic.LoadInt32(&requestCount))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&syncErrorCount))
+	assert.Empty(t, segmentUpdater.Calls)
+	assert.Empty(t, largeSegmentUpdater.Calls)
+	splitStorage.AssertExpectations(t)
+	appMonitor.AssertExpectations(t)
+}
+
+func TestSynchronizeFeatureFlagsPartialPage503(t *testing.T) {
+	pageOne := dtos.RuleChangesDTO{
+		FeatureFlags: dtos.FeatureFlagsDTO{
+			Since: -1,
+			Till:  10,
+			Splits: []dtos.SplitDTO{{
+				Name:            "featureFlag1",
+				ChangeNumber:    10,
+				Status:          split.Active,
+				TrafficTypeName: "user",
+				Conditions: []dtos.ConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Matchers: []dtos.MatcherDTO{
+					{MatcherType: "IN_SEGMENT", UserDefinedSegment: &dtos.UserDefinedSegmentMatcherDataDTO{SegmentName: "segment1"}},
+					{MatcherType: "IN_LARGE_SEGMENT", UserDefinedLargeSegment: &dtos.UserDefinedLargeSegmentMatcherDataDTO{LargeSegmentName: "large1"}},
+				}}}},
+			}},
+		},
+		RuleBasedSegments: dtos.RuleBasedSegmentsDTO{
+			Since: -1,
+			Till:  10,
+			RuleBasedSegments: []dtos.RuleBasedSegmentDTO{{
+				Name:            "ruleBasedSegment1",
+				ChangeNumber:    10,
+				Status:          split.Active,
+				TrafficTypeName: "user",
+				Conditions: []dtos.RuleBasedConditionDTO{{MatcherGroup: dtos.MatcherGroupDTO{Matchers: []dtos.MatcherDTO{
+					{MatcherType: "IN_SEGMENT", UserDefinedSegment: &dtos.UserDefinedSegmentMatcherDataDTO{SegmentName: "segment2"}},
+				}}}},
+			}},
+		},
+	}
+	terminalPage := dtos.RuleChangesDTO{
+		FeatureFlags:      dtos.FeatureFlagsDTO{Since: 20, Till: 20, Splits: []dtos.SplitDTO{}},
+		RuleBasedSegments: dtos.RuleBasedSegmentsDTO{Since: 20, Till: 20, RuleBasedSegments: []dtos.RuleBasedSegmentDTO{}},
+	}
+
+	var requestsMutex sync.Mutex
+	requests := make([]string, 0, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/splitChanges", r.URL.Path)
+		assert.Equal(t, specs.FLAG_V1_3, r.URL.Query().Get("s"))
+		since := r.URL.Query().Get("since")
+		rbSince := r.URL.Query().Get("rbSince")
+		assert.Equal(t, since, rbSince)
+
+		requestsMutex.Lock()
+		requests = append(requests, since+"/"+rbSince)
+		requestNumber := len(requests)
+		requestsMutex.Unlock()
+
+		switch requestNumber {
+		case 1:
+			assert.Equal(t, "-1", since)
+			w.Header().Set("Content-Type", "application/json")
+			assert.NoError(t, json.NewEncoder(w).Encode(pageOne))
+		case 2:
+			assert.Equal(t, "10", since)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 3:
+			assert.Equal(t, "10", since)
+			w.Header().Set("Content-Type", "application/json")
+			assert.NoError(t, json.NewEncoder(w).Encode(terminalPage))
+		default:
+			t.Errorf("unexpected splitChanges request %d", requestNumber)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	logger := logging.NewLogger(&logging.LoggerOptions{})
+	splitStorage := mutexmap.NewMMSplitStorage(flagsets.NewFlagSetFilter(nil))
+	ruleBasedSegmentStorage := mutexmap.NewRuleBasedSegmentsStorage()
+	largeSegmentStorage := mutexmap.NewLargeSegmentsStorage()
+	telemetryStorage := storageMock.MockTelemetryStorage{
+		RecordSyncErrorCall:      func(resource, status int) {},
+		RecordSyncLatencyCall:    func(resource int, latency time.Duration) {},
+		RecordSuccessfulSyncCall: func(resource int, when time.Time) {},
+	}
+	appMonitor := &hcMock.ApplicationMonitorMock{}
+	appMonitor.On("NotifyEvent", mock.Anything).Return().Twice()
+	featureFlagRules := append(goClientFeatureFlagsRules, constants.MatcherTypeInLargeSegment)
+	ruleBuilder := grammar.NewRuleBuilder(nil, ruleBasedSegmentStorage, largeSegmentStorage, featureFlagRules, goClientRuleBasedSegmentRules, logger, nil)
+	fetcher := api.NewHTTPSplitFetcher("", conf.AdvancedConfig{
+		SdkURL:      server.URL,
+		HTTPTimeout: 5,
+	}, logger, dtos.Metadata{})
+	splitUpdater := split.NewSplitUpdater(splitStorage, ruleBasedSegmentStorage, fetcher, logger, telemetryStorage, appMonitor, flagsets.NewFlagSetFilter(nil), ruleBuilder, false, specs.FLAG_V1_3)
+	segmentUpdater := &syncMocks.SegmentUpdaterMock{}
+	var segmentCalls int32
+	segmentUpdater.On("IsSegmentCached").Return(false).Twice()
+	segmentUpdater.On("SynchronizeSegment", "segment1", (*int64)(nil)).
+		Run(func(args mock.Arguments) { atomic.AddInt32(&segmentCalls, 1) }).
+		Return(&segment.UpdateResult{}, nil).Once()
+	segmentUpdater.On("SynchronizeSegment", "segment2", (*int64)(nil)).
+		Run(func(args mock.Arguments) { atomic.AddInt32(&segmentCalls, 1) }).
+		Return(&segment.UpdateResult{}, nil).Once()
+	largeSegmentUpdater := &syncMocks.LargeSegmentUpdaterMock{}
+	var largeSegmentCalls int32
+	largeSegmentUpdater.On("IsCached", "large1").Return(false).Once()
+	largeSegmentUpdater.On("SynchronizeLargeSegment", "large1", (*int64)(nil)).
+		Run(func(args mock.Arguments) { atomic.AddInt32(&largeSegmentCalls, 1) }).
+		Return((*int64)(nil), nil).Once()
+	syncForTest := NewSynchronizer(conf.AdvancedConfig{}, SplitTasks{}, Workers{
+		SplitUpdater:        splitUpdater,
+		SegmentUpdater:      segmentUpdater,
+		LargeSegmentUpdater: largeSegmentUpdater,
+	}, logger, nil)
+	ffChange := dtos.NewSplitChangeUpdate(
+		dtos.NewBaseUpdate(dtos.NewBaseMessage(0, "some"), 20),
+		common.Int64Ref(-1),
+		nil,
+	)
+
+	err := syncForTest.SynchronizeFeatureFlags(ffChange)
+
+	var httpError *dtos.HTTPError
+	if assert.ErrorAs(t, err, &httpError) {
+		assert.Equal(t, http.StatusServiceUnavailable, httpError.Code)
+	}
+	changeNumber, changeNumberError := splitStorage.ChangeNumber()
+	assert.NoError(t, changeNumberError)
+	assert.Equal(t, int64(10), changeNumber)
+	rbChangeNumber, rbChangeNumberError := ruleBasedSegmentStorage.ChangeNumber()
+	assert.NoError(t, rbChangeNumberError)
+	assert.Equal(t, int64(10), rbChangeNumber)
+	assert.Eventually(t, func() bool {
+		return atomic.LoadInt32(&segmentCalls) == 2 && atomic.LoadInt32(&largeSegmentCalls) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	requestsMutex.Lock()
+	assert.Equal(t, []string{"-1/-1", "10/10"}, requests)
+	requestsMutex.Unlock()
+
+	err = syncForTest.SynchronizeFeatureFlags(ffChange)
+
+	assert.NoError(t, err)
+	changeNumber, changeNumberError = splitStorage.ChangeNumber()
+	assert.NoError(t, changeNumberError)
+	assert.Equal(t, int64(20), changeNumber)
+	rbChangeNumber, rbChangeNumberError = ruleBasedSegmentStorage.ChangeNumber()
+	assert.NoError(t, rbChangeNumberError)
+	assert.Equal(t, int64(20), rbChangeNumber)
+	segmentUpdater.AssertNumberOfCalls(t, "SynchronizeSegment", 2)
+	largeSegmentUpdater.AssertNumberOfCalls(t, "SynchronizeLargeSegment", 1)
+	requestsMutex.Lock()
+	assert.Equal(t, []string{"-1/-1", "10/10", "10/10"}, requests)
+	requestsMutex.Unlock()
+	segmentUpdater.AssertExpectations(t)
+	largeSegmentUpdater.AssertExpectations(t)
+	appMonitor.AssertExpectations(t)
 }
 
 func TestSyncAllWithLargeSegmentLazyLoad(t *testing.T) {

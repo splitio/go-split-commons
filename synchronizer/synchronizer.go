@@ -240,6 +240,9 @@ func (s *SynchronizerImpl) SynchronizeConfig(update *dtos.ConfigChangeUpdate) er
 // SynchronizeFeatureFlags syncs featureFlags
 func (s *SynchronizerImpl) SynchronizeFeatureFlags(ffChange *dtos.SplitChangeUpdate) error {
 	result, err := s.workers.SplitUpdater.SynchronizeFeatureFlags(ffChange)
+	if result == nil {
+		return err
+	}
 	s.synchronizeSegmentsAfterSplitAndRBSync(result.ReferencedSegments)
 	s.synchronizeLargeSegmentsAfterSplitSync(result.ReferencedLargeSegments)
 	return err
