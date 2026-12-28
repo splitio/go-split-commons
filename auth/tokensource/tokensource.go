@@ -13,21 +13,37 @@ import (
 
 const refreshMargin = 60 * time.Second
 
-// AuthFunc obtains a JWT and an opaque auth response. Implementations should return
-// an AuthError when the failure reason and retryability are known.
+// AuthFunc obtains a JWT and an opaque auth response. Implementations must return
+// an AuthError for retryable failures. Other errors are non-retryable by default.
 type AuthFunc func() (jwt string, response interface{}, err error)
 
-// Grant is an immutable auth grant. ExpiresAt is seconds since the Unix epoch,
-// decoded from the JWT exp claim without verifying the token.
+// Grant is an immutable auth grant. Its response remains opaque and is never
+// read or interpreted by TokenSource.
 type Grant struct {
-	JWT       string
-	ExpiresAt int64
-	Response  interface{}
+	jwt       string
+	expiresAt int64
+	response  interface{}
+}
+
+// JWT returns the encoded JSON Web Token.
+func (g Grant) JWT() string {
+	return g.jwt
+}
+
+// ExpiresAt returns seconds since the Unix epoch, decoded from the JWT exp
+// claim without verifying the token.
+func (g Grant) ExpiresAt() int64 {
+	return g.expiresAt
+}
+
+// Response returns the opaque auth response owned by the auth implementation.
+func (g Grant) Response() interface{} {
+	return g.response
 }
 
 // String redacts the JWT and omits the opaque response, which can also contain the JWT.
 func (g Grant) String() string {
-	return fmt.Sprintf("Grant{JWT:[REDACTED] ExpiresAt:%d}", g.ExpiresAt)
+	return fmt.Sprintf("Grant{JWT:[REDACTED] ExpiresAt:%d}", g.expiresAt)
 }
 
 // GoString redacts the JWT when a grant is formatted with %#v.
@@ -150,7 +166,7 @@ func (s *TokenSource) Refresh(stale *Grant) (*Grant, error) {
 	}
 
 	s.mutex.Lock()
-	if s.current != nil && s.current.ExpiresAt > stale.ExpiresAt {
+	if s.current != nil && s.current.ExpiresAt() > stale.ExpiresAt() {
 		current := s.current
 		s.mutex.Unlock()
 		return current, nil
@@ -169,7 +185,7 @@ func (s *TokenSource) Refresh(stale *Grant) (*Grant, error) {
 	if err != nil {
 		return nil, err
 	}
-	if grant == stale || grant.ExpiresAt <= stale.ExpiresAt {
+	if grant == stale || grant.ExpiresAt() <= stale.ExpiresAt() {
 		return nil, &AuthError{Reason: "stale_token", Retryable: true}
 	}
 	return grant, nil
@@ -185,7 +201,7 @@ func (s *TokenSource) OnRefresh(callback func()) {
 }
 
 func (s *TokenSource) expiresWithinMargin(grant *Grant) bool {
-	return time.Unix(grant.ExpiresAt, 0).Sub(s.now()) < refreshMargin
+	return time.Unix(grant.ExpiresAt(), 0).Sub(s.now()) < refreshMargin
 }
 
 func (s *TokenSource) startFlightLocked() *authFlight {
@@ -201,7 +217,7 @@ func (s *TokenSource) executeFlight(flight *authFlight, trigger string) (*Grant,
 		if errors.As(err, &authError) {
 			err = authError
 		} else {
-			err = &AuthError{Reason: "network", Retryable: true, Cause: err}
+			err = &AuthError{Reason: "auth", Retryable: false, Cause: err}
 		}
 	}
 
@@ -211,19 +227,22 @@ func (s *TokenSource) executeFlight(flight *authFlight, trigger string) (*Grant,
 	}
 
 	s.mutex.Lock()
-	defer s.mutex.Unlock()
 	if err != nil {
 		flight.err = err
 	} else {
-		if s.current == nil || fetched.ExpiresAt > s.current.ExpiresAt {
+		if s.current == nil || fetched.ExpiresAt() > s.current.ExpiresAt() {
 			s.current = fetched
 		}
 		flight.grant = s.current
-		s.logger.Info(fmt.Sprintf("Token grant fetched with expires_at=%d after %s", fetched.ExpiresAt, trigger))
-		s.notifyRefresh()
 	}
 	s.flight = nil
 	close(flight.done)
+	s.mutex.Unlock()
+
+	if err == nil {
+		s.logger.Info(fmt.Sprintf("Token grant fetched with expires_at=%d after %s", fetched.ExpiresAt(), trigger))
+		s.notifyRefresh()
+	}
 	return flight.grant, flight.err
 }
 
@@ -231,7 +250,7 @@ func (s *TokenSource) notifyRefresh() {
 	callback := s.onRefresh.Load().(callbackHolder).callback
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			s.logger.Warning("Token refresh callback failed: ", recovered)
+			s.logger.Warning("Token refresh callback failed")
 		}
 	}()
 	callback()

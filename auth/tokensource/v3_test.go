@@ -9,6 +9,9 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/splitio/go-split-commons/v10/conf"
 )
 
 func TestV3AuthClientRequestAndOpaqueResponse(t *testing.T) {
@@ -37,18 +40,18 @@ func TestV3AuthClientRequestAndOpaqueResponse(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewV3AuthClient("sdk-key", server.URL+"/custom?existing=yes", server.Client())
+	client := NewV3AuthClient("sdk-key", conf.AdvancedConfig{AuthServiceURL: server.URL + "/custom?existing=yes"}, server.Client())
 	source := New(client.Authenticate)
 	grant, err := source.Current()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if grant.JWT != token || grant.ExpiresAt != 2000 || calls != 1 {
+	if grant.JWT() != token || grant.ExpiresAt() != 2000 || calls != 1 {
 		t.Fatalf("grant=%+v auth calls=%d", grant, calls)
 	}
-	raw, ok := grant.Response.(json.RawMessage)
+	raw, ok := grant.Response().(json.RawMessage)
 	if !ok {
-		t.Fatalf("response type=%T, want json.RawMessage", grant.Response)
+		t.Fatalf("response type=%T, want json.RawMessage", grant.Response())
 	}
 	var decoded struct {
 		Config struct {
@@ -62,6 +65,22 @@ func TestV3AuthClientRequestAndOpaqueResponse(t *testing.T) {
 	}
 	if decoded.Config.Streaming.Enabled {
 		t.Fatal("opaque response was not preserved")
+	}
+}
+
+func TestV3AuthClientUsesAdvancedConfigDefaults(t *testing.T) {
+	defaults := conf.GetDefaultAdvancedConfig()
+	client := NewV3AuthClient("sdk-key", conf.AdvancedConfig{}, nil)
+	if client.authServiceURL != defaults.AuthServiceURL {
+		t.Fatalf("auth URL=%q, want %q", client.authServiceURL, defaults.AuthServiceURL)
+	}
+	if client.httpClient.Timeout != time.Duration(defaults.HTTPTimeout)*time.Second {
+		t.Fatalf("timeout=%s", client.httpClient.Timeout)
+	}
+
+	client = NewV3AuthClient("sdk-key", conf.AdvancedConfig{AuthServiceURL: "https://proxy.example", HTTPTimeout: 5}, nil)
+	if client.authServiceURL != "https://proxy.example" || client.httpClient.Timeout != 5*time.Second {
+		t.Fatalf("custom config was not preserved: URL=%q timeout=%s", client.authServiceURL, client.httpClient.Timeout)
 	}
 }
 
@@ -86,7 +105,7 @@ func TestV3AuthClientStatusErrors(t *testing.T) {
 			}))
 			defer server.Close()
 
-			client := NewV3AuthClient("sdk-key", server.URL, server.Client())
+			client := NewV3AuthClient("sdk-key", conf.AdvancedConfig{AuthServiceURL: server.URL}, server.Client())
 			_, _, err := client.Authenticate()
 			var authError *AuthError
 			if !errors.As(err, &authError) {
@@ -111,7 +130,7 @@ func TestV3AuthClientInvalidResponses(t *testing.T) {
 			}))
 			defer server.Close()
 
-			client := NewV3AuthClient("sdk-key", server.URL, server.Client())
+			client := NewV3AuthClient("sdk-key", conf.AdvancedConfig{AuthServiceURL: server.URL}, server.Client())
 			_, _, err := client.Authenticate()
 			var authError *AuthError
 			if !errors.As(err, &authError) || authError.Reason != "invalid_response" || authError.Retryable {
@@ -123,7 +142,7 @@ func TestV3AuthClientInvalidResponses(t *testing.T) {
 
 func TestV3AuthClientNetworkFailureIsRetryable(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {}))
-	client := NewV3AuthClient("sdk-key", server.URL, server.Client())
+	client := NewV3AuthClient("sdk-key", conf.AdvancedConfig{AuthServiceURL: server.URL}, server.Client())
 	server.Close()
 
 	_, _, err := client.Authenticate()

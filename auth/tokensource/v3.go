@@ -8,14 +8,13 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/splitio/go-split-commons/v10/conf"
 )
 
 const (
-	// DefaultAuthServiceURL is used when no custom auth service is configured.
-	DefaultAuthServiceURL = "https://auth.split.io"
-	v3AuthPath            = "/api/v3/auth"
-	authCapabilities      = "flags-ss,large-segments"
-	defaultHTTPTimeout    = 30 * time.Second
+	v3AuthPath       = "/api/v3/auth"
+	authCapabilities = "flags-ss,large-segments"
 )
 
 // V3AuthClient calls the v3 auth endpoint. It does not retry requests.
@@ -25,17 +24,21 @@ type V3AuthClient struct {
 	httpClient     *http.Client
 }
 
-// NewV3AuthClient builds a v3 auth client. authServiceURL is a base URL, using
-// the same convention as the existing v1 client. A nil HTTP client uses a
-// client with the standard SDK timeout.
-func NewV3AuthClient(apiKey string, authServiceURL string, httpClient *http.Client) *V3AuthClient {
-	if authServiceURL == "" {
-		authServiceURL = DefaultAuthServiceURL
+// NewV3AuthClient builds a v3 auth client from the same configuration used by
+// the existing v1 client. A nil HTTP client uses the configured SDK timeout.
+func NewV3AuthClient(apiKey string, cfg conf.AdvancedConfig, httpClient *http.Client) *V3AuthClient {
+	defaults := conf.GetDefaultAdvancedConfig()
+	if cfg.AuthServiceURL == "" {
+		cfg.AuthServiceURL = defaults.AuthServiceURL
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
+		timeout := cfg.HTTPTimeout
+		if timeout <= 0 {
+			timeout = defaults.HTTPTimeout
+		}
+		httpClient = &http.Client{Timeout: time.Duration(timeout) * time.Second}
 	}
-	return &V3AuthClient{apiKey: apiKey, authServiceURL: authServiceURL, httpClient: httpClient}
+	return &V3AuthClient{apiKey: apiKey, authServiceURL: cfg.AuthServiceURL, httpClient: httpClient}
 }
 
 // Authenticate obtains a JWT and returns the raw JSON response as an opaque value.

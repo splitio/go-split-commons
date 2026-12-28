@@ -20,7 +20,7 @@ func newGrant(jwt string, response interface{}) (*Grant, error) {
 	if claims.ExpiresAt == nil {
 		return nil, invalidTokenError(errors.New("missing exp claim"))
 	}
-	return &Grant{JWT: jwt, ExpiresAt: *claims.ExpiresAt, Response: response}, nil
+	return &Grant{jwt: jwt, expiresAt: *claims.ExpiresAt, response: response}, nil
 }
 
 // DecodeEnvironmentID decodes x-fme-envId from a JWT without verifying its signature.

@@ -58,7 +58,7 @@ func TestCurrentUsesStrictExpiryMarginAndPreservesOpaqueResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if refreshed.ExpiresAt != 2000 || refreshed.Response != "response-2" {
+	if refreshed.ExpiresAt() != 2000 || refreshed.Response() != "response-2" {
 		t.Fatalf("unexpected refreshed grant: %+v", refreshed)
 	}
 	if calls != 2 || callbacks != 2 {
@@ -122,7 +122,7 @@ func TestFiftyConcurrentRefreshCallsShareOneAuthCall(t *testing.T) {
 		if errorsByCall[index] != nil {
 			t.Fatalf("refresh %d failed: %v", index, errorsByCall[index])
 		}
-		if grants[index] != grants[0] || grants[index].ExpiresAt != 2002 {
+		if grants[index] != grants[0] || grants[index].ExpiresAt() != 2002 {
 			t.Fatalf("refresh %d did not share the refreshed grant", index)
 		}
 	}
@@ -207,6 +207,20 @@ func TestAuthFailureIsNotRetriedAndPreservesAuthError(t *testing.T) {
 	}
 }
 
+func TestUnknownAuthErrorIsNonRetryable(t *testing.T) {
+	cause := errors.New("invalid auth configuration")
+	source := New(func() (string, interface{}, error) { return "", nil, cause })
+
+	_, err := source.Current()
+	var authError *AuthError
+	if !errors.As(err, &authError) || authError.Reason != "auth" || authError.Retryable {
+		t.Fatalf("error=%v, want non-retryable auth AuthError", err)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatal("error cause was not preserved")
+	}
+}
+
 func TestCallbackFailureAndLogsDoNotExposeTokens(t *testing.T) {
 	const tokenSignature = "secret-token-signature"
 	var output bytes.Buffer
@@ -215,10 +229,11 @@ func TestCallbackFailureAndLogsDoNotExposeTokens(t *testing.T) {
 		InfoWriter:    &output,
 		WarningWriter: &output,
 	})
+	token := testJWT(2000) + tokenSignature
 	source := New(func() (string, interface{}, error) {
-		return testJWT(2000) + tokenSignature, nil, nil
+		return token, nil, nil
 	}, WithClock(fixedClock(0)), WithLogger(logger))
-	source.OnRefresh(func() { panic("callback failed") })
+	source.OnRefresh(func() { panic("callback failed: " + token) })
 
 	grant, err := source.Current()
 	if err != nil {
@@ -228,11 +243,46 @@ func TestCallbackFailureAndLogsDoNotExposeTokens(t *testing.T) {
 	if !strings.Contains(logs, "expires_at=2000") || !strings.Contains(logs, "after initial") || !strings.Contains(logs, "callback failed") {
 		t.Fatalf("missing refresh diagnostics: %s", logs)
 	}
-	if strings.Contains(logs, grant.JWT) || strings.Contains(logs, tokenSignature) {
+	if strings.Contains(logs, grant.JWT()) || strings.Contains(logs, tokenSignature) {
 		t.Fatalf("logs exposed token: %s", logs)
 	}
-	if strings.Contains(fmt.Sprint(grant), grant.JWT) || strings.Contains(fmt.Sprintf("%#v", grant), grant.JWT) {
+	if strings.Contains(fmt.Sprint(grant), grant.JWT()) || strings.Contains(fmt.Sprintf("%#v", grant), grant.JWT()) {
 		t.Fatal("grant formatting exposed token")
+	}
+}
+
+func TestOnRefreshCanCallCurrent(t *testing.T) {
+	var calls int32
+	source := New(func() (string, interface{}, error) {
+		atomic.AddInt32(&calls, 1)
+		return testJWT(2000), nil, nil
+	}, WithClock(fixedClock(0)))
+
+	callbackDone := make(chan struct{})
+	var callbackErr error
+	source.OnRefresh(func() {
+		_, callbackErr = source.Current()
+		close(callbackDone)
+	})
+	currentDone := make(chan error, 1)
+	go func() {
+		_, err := source.Current()
+		currentDone <- err
+	}()
+
+	select {
+	case <-callbackDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("re-entrant callback deadlocked")
+	}
+	if callbackErr != nil {
+		t.Fatal(callbackErr)
+	}
+	if err := <-currentDone; err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("auth calls=%d, want 1", calls)
 	}
 }
 
