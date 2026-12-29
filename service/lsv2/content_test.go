@@ -238,7 +238,26 @@ func TestContentJWTIsNotForwardedToDifferentHost(t *testing.T) {
 	defer server.Close()
 
 	baseURL := strings.Replace(server.URL, "127.0.0.1", "localhost", 1)
-	client := NewContentClient(baseURL, server.Client(), nil)
+	client := NewContentClient(baseURL, server.Client(), newTokenSource(testJWT("token")))
+	result, err := client.Download(contentFile(server.URL, content, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(result.Path)
+}
+
+func TestContentJWTIsNotForwardedOnSchemeDowngrade(t *testing.T) {
+	content := []byte("public")
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Authorization") != "" {
+			t.Error("JWT was forwarded over a downgraded scheme")
+		}
+		_, _ = writer.Write(content)
+	}))
+	defer server.Close()
+
+	baseURL := "https://" + strings.TrimPrefix(server.URL, "http://")
+	client := NewContentClient(baseURL, server.Client(), newTokenSource(testJWT("token")))
 	result, err := client.Download(contentFile(server.URL, content, 0))
 	if err != nil {
 		t.Fatal(err)
@@ -264,6 +283,34 @@ func TestContentRedirectsAreNotFollowed(t *testing.T) {
 	if err == nil || err.Reason != "http_302" || requests != 1 {
 		t.Fatalf("error=%+v requests=%d", err, requests)
 	}
+}
+
+func TestContentStalledReadTimesOut(t *testing.T) {
+	baseline := tempPaths(t)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		_, _ = writer.Write([]byte("first"))
+		if flusher, ok := writer.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-request.Context().Done():
+		case <-time.After(2 * time.Second):
+			t.Error("server did not observe request cancellation")
+		}
+	}))
+	defer server.Close()
+
+	client := NewContentClient(server.URL, server.Client(), newTokenSource(testJWT("token")))
+	client.idleTimeout = 50 * time.Millisecond
+	started := time.Now()
+	_, err := client.Download(contentFile(server.URL, make([]byte, 1024), 0))
+	if err == nil || err.Reason != Network || !err.Retryable {
+		t.Fatalf("error=%+v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("stalled read took %s to time out", elapsed)
+	}
+	assertNoNewTempFiles(t, baseline)
 }
 
 func TestContentNetworkFailureIsRetryable(t *testing.T) {

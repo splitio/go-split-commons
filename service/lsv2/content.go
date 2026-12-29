@@ -1,6 +1,7 @@
 package lsv2
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"io"
@@ -32,9 +33,10 @@ type ContentResult struct {
 
 // ContentClient downloads and verifies version 2 content artifacts.
 type ContentClient struct {
-	baseURL string
-	client  *authenticatedClient
-	now     func() time.Time
+	baseURL     string
+	client      *authenticatedClient
+	now         func() time.Time
+	idleTimeout time.Duration
 }
 
 // NewContentClient builds a content client with compression and redirects
@@ -57,9 +59,10 @@ func NewContentClient(baseURL string, httpClient *http.Client, tokens *tokensour
 	}
 
 	return &ContentClient{
-		baseURL: baseURL,
-		client:  &authenticatedClient{client: &clientCopy, tokens: tokens},
-		now:     time.Now,
+		baseURL:     baseURL,
+		client:      &authenticatedClient{client: &clientCopy, tokens: tokens},
+		now:         time.Now,
+		idleTimeout: contentIdleTimeout,
 	}
 }
 
@@ -83,8 +86,12 @@ func (c *ContentClient) Download(file *dtos.File) (*ContentResult, *Error) {
 	if err != nil {
 		return nil, &Error{Reason: "invalid_url", Retryable: false, Cause: err}
 	}
-	authorize := strings.EqualFold(target.Host, base.Host)
-	response, requestErr := c.client.get(target.String(), authorize)
+	authorize := strings.EqualFold(target.Scheme, base.Scheme) && strings.EqualFold(target.Host, base.Host)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	timer := time.AfterFunc(c.idleTimeout, cancel)
+	defer timer.Stop()
+	response, requestErr := c.client.getContext(ctx, target.String(), authorize)
 	if requestErr != nil {
 		switch requestErr.StatusCode {
 		case http.StatusNotFound:
@@ -95,7 +102,8 @@ func (c *ContentClient) Download(file *dtos.File) (*ContentResult, *Error) {
 			return nil, retryAfter(requestErr, c.now())
 		}
 	}
-	defer response.Body.Close()
+	body := &idleReadCloser{ReadCloser: response.Body, timer: timer, timeout: c.idleTimeout}
+	defer body.Close()
 	if response.StatusCode != http.StatusOK {
 		return nil, &Error{Reason: "http_" + strconv.Itoa(response.StatusCode), StatusCode: response.StatusCode, Retryable: false}
 	}
@@ -117,7 +125,7 @@ func (c *ContentClient) Download(file *dtos.File) (*ContentResult, *Error) {
 	prefixSize := 0
 	actualSize := int64(0)
 	for {
-		read, readErr := response.Body.Read(buffer)
+		read, readErr := body.Read(buffer)
 		if read > 0 {
 			if prefixSize < len(prefix) {
 				prefixSize += copy(prefix[prefixSize:], buffer[:read])
@@ -163,6 +171,25 @@ func (c *ContentClient) Download(file *dtos.File) (*ContentResult, *Error) {
 		return nil, &Error{Reason: "io", Retryable: false, Cause: err}
 	}
 	return &ContentResult{Outcome: OutcomeSuccess, Path: path, Size: actualSize}, nil
+}
+
+type idleReadCloser struct {
+	io.ReadCloser
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (r *idleReadCloser) Read(buffer []byte) (int, error) {
+	read, err := r.ReadCloser.Read(buffer)
+	if read > 0 {
+		r.timer.Reset(r.timeout)
+	}
+	return read, err
+}
+
+func (r *idleReadCloser) Close() error {
+	r.timer.Stop()
+	return r.ReadCloser.Close()
 }
 
 func rawContentTransport(base *http.Transport) *http.Transport {

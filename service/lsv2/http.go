@@ -2,6 +2,7 @@
 package lsv2
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -77,8 +78,12 @@ type authenticatedClient struct {
 }
 
 func (c *authenticatedClient) get(target string, authorize bool) (*http.Response, *Error) {
+	return c.getContext(context.Background(), target, authorize)
+}
+
+func (c *authenticatedClient) getContext(ctx context.Context, target string, authorize bool) (*http.Response, *Error) {
 	if !authorize {
-		response, err := c.execute(target, "")
+		response, err := c.execute(ctx, target, "")
 		if err != nil {
 			return nil, err
 		}
@@ -93,7 +98,7 @@ func (c *authenticatedClient) get(target string, authorize bool) (*http.Response
 		return nil, fromAuthError(err)
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		response, requestErr := c.execute(target, grant.JWT())
+		response, requestErr := c.execute(ctx, target, grant.JWT())
 		if requestErr == nil {
 			return response, nil
 		}
@@ -109,8 +114,8 @@ func (c *authenticatedClient) get(target string, authorize bool) (*http.Response
 	return nil, &Error{Reason: "http_401", StatusCode: http.StatusUnauthorized, Retryable: false}
 }
 
-func (c *authenticatedClient) execute(target string, jwt string) (*http.Response, *Error) {
-	request, err := http.NewRequest(http.MethodGet, target, nil)
+func (c *authenticatedClient) execute(ctx context.Context, target string, jwt string) (*http.Response, *Error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return nil, &Error{Reason: "invalid_url", Retryable: false, Cause: err}
 	}
